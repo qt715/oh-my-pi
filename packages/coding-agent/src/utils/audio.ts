@@ -457,6 +457,8 @@ function audioInputFamilyForApi(api: Model["api"]): AudioInputFamily {
 		case "google-generative-ai":
 		case "google-vertex":
 		case "google-interactions":
+		// agy forwards ACP audio blocks to its Gemini models as they are.
+		case "antigravity-acp":
 			return GEMINI_AUDIO_INPUT;
 		case "openai-completions":
 		case "openrouter":

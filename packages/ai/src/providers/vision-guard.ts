@@ -269,6 +269,7 @@ export function sendsAudioInputOnWire(model: Model<Api>): boolean {
 		case "openrouter":
 		case "openai-codex-responses":
 		case "azure-openai-responses":
+		case "antigravity-acp":
 			return true;
 		case "openai-responses":
 			return !(
@@ -290,6 +291,8 @@ export function sendsVideoInputOnWire(model: Model<Api>): boolean {
 	if (GEMINI_MEDIA_APIS[model.api]) return true;
 	switch (model.api) {
 		case "openrouter":
+		// agy embeds the clip as an ACP `resource` blob.
+		case "antigravity-acp":
 			return true;
 		case "openai-responses":
 			return Boolean(

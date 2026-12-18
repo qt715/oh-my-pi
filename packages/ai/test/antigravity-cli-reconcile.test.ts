@@ -1,12 +1,19 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
+	inputBlocks,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import {
+	NON_AUDIO_PLACEHOLDER,
+	NON_VIDEO_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type {
 	AudioContent,
 	ImageContent,
@@ -14,12 +21,18 @@ import type {
 	TextContent,
 	UserMessage,
 	VideoDataContent,
+	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
 	return { role: "user", content, timestamp: 0 };
 }
+
+/** A model agy serves without native audio or video (Claude, GPT-OSS). */
+const NO_MEDIA = { audio: false, video: false };
+/** agy's Gemini models: audio blocks and embedded video blobs reach the model. */
+const AV = { audio: true, video: true };
 
 function img(data: string): ImageContent {
 	return { type: "image", data, mimeType: "image/png" };
@@ -174,7 +187,7 @@ describe("antigravity-cli planTurn", () => {
 
 describe("antigravity-cli toolResultDelivery", () => {
 	it("keeps small text inline over MCP and sends nothing ahead of it", () => {
-		expect(toolResultDelivery(toolResultMessage("agy_1", "x".repeat(8 * 1024)))).toEqual({
+		expect(toolResultDelivery(toolResultMessage("agy_1", "x".repeat(8 * 1024)), NO_MEDIA)).toEqual({
 			mcp: { content: [{ type: "text", text: "x".repeat(8 * 1024) }], isError: false },
 			prompt: [],
 		});
@@ -186,6 +199,7 @@ describe("antigravity-cli toolResultDelivery", () => {
 		const image = img("c21hbGw=");
 		const delivery = toolResultDelivery(
 			toolResultMessage("agy_1", "", { content: [{ type: "text", text }, image], isError: true }),
+			NO_MEDIA,
 		);
 
 		expect(delivery.mcp).toEqual({
@@ -209,6 +223,7 @@ describe("antigravity-cli toolResultDelivery", () => {
 		const image = img("c21hbGw=");
 		const delivery = toolResultDelivery(
 			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "Read image" }, image] }),
+			NO_MEDIA,
 		);
 
 		expect(delivery.mcp.content).toEqual([
@@ -221,7 +236,7 @@ describe("antigravity-cli toolResultDelivery", () => {
 
 describe("antigravity-cli replayPrompt", () => {
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
-		const blocks = replayPrompt(turn().slice(0, 3));
+		const blocks = replayPrompt(turn().slice(0, 3), NO_MEDIA);
 		const last = blocks.at(-1);
 
 		expect(blocks).toContainEqual({ type: "text", text: "check foo" });
@@ -230,7 +245,7 @@ describe("antigravity-cli replayPrompt", () => {
 	});
 
 	it("sends trailing input after the checkpoint without a resume instruction", () => {
-		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+		const blocks = replayPrompt([...turn(), user("commit and push the changes")], NO_MEDIA);
 
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
@@ -239,7 +254,7 @@ describe("antigravity-cli replayPrompt", () => {
 	it("classifies an oversized replay as a context overflow", async () => {
 		const error = (() => {
 			try {
-				replayPrompt([user("x".repeat(150_001))]);
+				replayPrompt([user("x".repeat(150_001))], NO_MEDIA);
 			} catch (error) {
 				return error;
 			}
@@ -266,8 +281,82 @@ describe("antigravity-cli replayPrompt", () => {
 			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "ok" }, audio] }),
 			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
 		];
-		const blocks = replayPrompt([...messages, user("next")]);
+		const blocks = replayPrompt([...messages, user("next")], NO_MEDIA);
 		expect(blocks).toContainEqual({ type: "text", text: NON_VIDEO_PLACEHOLDER });
 		expect(blocks).toContainEqual({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+	});
+
+	it("replays historical audio and video natively when the model takes them", () => {
+		const audio: AudioContent = { type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" };
+		const video: VideoDataContent = { type: "video_data", data: "VklERU8=", mimeType: "video/mp4" };
+		const messages: Message[] = [
+			{ role: "user", content: [{ type: "text", text: "watch" }, video], timestamp: 0 },
+			assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "a.mp3" } }]),
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "ok" }, audio] }),
+			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+		];
+		const blocks = replayPrompt([...messages, user("next")], AV);
+		expect(blocks).toContainEqual({
+			type: "resource",
+			resource: { uri: "attachment:video.mp4", mimeType: "video/mp4", blob: "VklERU8=" },
+		});
+		expect(blocks).toContainEqual({ type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" });
+		expect(blocks).not.toContainEqual({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+	});
+});
+
+describe("antigravity-cli native media", () => {
+	it("delivers tool-result audio and video in the prompt block and names them media over MCP", () => {
+		const audio: AudioContent = { type: "audio", data: "QVVESU8=", mimeType: "audio/flac" };
+		const video: VideoDataContent = { type: "video_data", data: "VklERU8=", mimeType: "video/quicktime" };
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "Video clip" }, video, audio] }),
+			AV,
+		);
+
+		expect(delivery.mcp.content).toEqual([
+			{ type: "text", text: "Video clip" },
+			{ type: "text", text: '[Media delivered in the matching <tool_result id="agy_1" name="read"> prompt block]' },
+		]);
+		expect(delivery.prompt.slice(1, -1)).toEqual([
+			{ type: "resource", resource: { uri: "attachment:video.mov", mimeType: "video/quicktime", blob: "VklERU8=" } },
+			{ type: "audio", data: "QVVESU8=", mimeType: "audio/flac" },
+		]);
+	});
+
+	it("keeps previews and placeholders for media without bytes or a model that cannot take it", () => {
+		const preview = img("cHJldmlldw==");
+		const uploaded: VideoDataContent = {
+			type: "video_data",
+			data: "",
+			mimeType: "video/mp4",
+			preview,
+			providerFile: { provider: "google", uri: "https://files/abc" },
+		};
+		const reference: VideoReferenceContent = {
+			type: "video",
+			videoId: "v1",
+			sourcePath: "/tmp/v.mp4",
+			mimeType: "video/mp4",
+		};
+		const audio: AudioContent = { type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" };
+		const message: UserMessage = { role: "user", content: [uploaded, reference, audio], timestamp: 0 };
+
+		expect(inputBlocks(message, AV)).toEqual([
+			preview,
+			{ type: "text", text: NON_VIDEO_PLACEHOLDER },
+			{ type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" },
+		]);
+		expect(inputBlocks(message, { audio: false, video: true }).at(-1)).toEqual({
+			type: "text",
+			text: NON_AUDIO_PLACEHOLDER,
+		});
+	});
+
+	it("sends audio and video only for agy's Gemini models", () => {
+		const gemini = getBundledModel("antigravity-cli", "gemini-4-neon");
+		const claude = getBundledModel("antigravity-cli", "claude-opus-5-5");
+		expect([sendsAudioInputOnWire(gemini), sendsVideoInputOnWire(gemini)]).toEqual([true, true]);
+		expect([sendsAudioInputOnWire(claude), sendsVideoInputOnWire(claude)]).toEqual([false, false]);
 	});
 });

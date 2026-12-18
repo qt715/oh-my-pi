@@ -24,6 +24,7 @@ import type {
 	ToolCall,
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
+import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "../vision-guard";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import {
 	type AgyAcpProcess,
@@ -46,6 +47,7 @@ import {
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
+	type AgyMediaSupport,
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
@@ -289,6 +291,7 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
+		const media: AgyMediaSupport = { audio: sendsAudioInputOnWire(model), video: sendsVideoInputOnWire(model) };
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
 		this.#cancelIdleStop();
 		const step: ActiveStep = {
@@ -380,7 +383,7 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay, media);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -405,11 +408,17 @@ export class AgyHost implements ProviderSessionState {
 				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && (!pending || pending.state === "detached")) {
 					this.#releasePending();
-					this.#prompt(model.id, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
+					this.#prompt(model.id, [
+						...lateToolResultPrompt(plan.toolResult, media),
+						...plan.input.flatMap(message => inputBlocks(message, media)),
+					]);
 				} else {
 					pending?.expiry.cancel();
-					const delivery = plan.toolResult && toolResultDelivery(plan.toolResult);
-					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
+					const delivery = plan.toolResult && toolResultDelivery(plan.toolResult, media);
+					const steer = [
+						...(delivery?.prompt ?? []),
+						...plan.input.flatMap(message => inputBlocks(message, media)),
+					];
 					if (steer.length > 0) {
 						const previous = this.#turn;
 						this.#prompt(model.id, steer);

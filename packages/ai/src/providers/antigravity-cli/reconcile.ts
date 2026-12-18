@@ -13,7 +13,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "../../types";
-import { flattenFallbackMediaBlocks, NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "../vision-guard";
+import { type MediaSupport, NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
@@ -27,6 +27,9 @@ type LedgerPart =
 
 // agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
 const REPLAY_TEXT_LIMIT = 150_000;
+
+/** Media agy's active model takes natively; images keep their existing path either way. */
+export type AgyMediaSupport = Pick<MediaSupport, "audio" | "video">;
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -165,7 +168,7 @@ function holds(entry: LedgerEntry, message: Message): boolean {
  * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+export function replayPrompt(replay: readonly Message[], media: AgyMediaSupport): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const blocks: ContentBlock[] = [];
@@ -186,18 +189,10 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 							blocks.push({ type: "text", text: part.text });
 							break;
 						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
 						case "audio":
-							blocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
-							break;
 						case "video":
 						case "video_data":
-							if (part.preview) {
-								blocks.push({ type: "image", data: part.preview.data, mimeType: part.preview.mimeType });
-							} else {
-								blocks.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
-							}
+							blocks.push(contentBlock(part, media));
 							break;
 						case "thinking":
 							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
@@ -216,7 +211,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	}
 	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+		if (isInputMessage(message)) blocks.push(...inputBlocks(message, media));
 	}
 	let bytes = 0;
 	for (const block of blocks) {
@@ -234,7 +229,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
-export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] {
+export function lateToolResultPrompt(result: ToolResultMessage, media: AgyMediaSupport): ContentBlock[] {
 	return [
 		{
 			type: "text",
@@ -244,7 +239,7 @@ export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] 
 				isError: result.isError,
 			}),
 		},
-		...contentBlocks(result.content),
+		...contentBlocks(result.content, media),
 		{ type: "text", text: "</tool_result>" },
 	];
 }
@@ -262,42 +257,47 @@ export interface ToolResultDelivery {
 }
 
 /**
- * Split a tool result between its MCP reply and ACP prompt blocks. agy offloads MCP images and
+ * Split a tool result between its MCP reply and ACP prompt blocks. agy offloads MCP media and
  * oversized MCP text to files the tool-less bridge agent cannot open, so that content travels
  * as a `<tool_result>` prompt block and the MCP reply points at it.
  */
-export function toolResultDelivery(result: ToolResultMessage): ToolResultDelivery {
+export function toolResultDelivery(result: ToolResultMessage, media: AgyMediaSupport): ToolResultDelivery {
+	const blocks = contentBlocks(result.content, media);
 	const texts: McpContent[] = [];
-	const images: ImageContent[] = [];
+	const attached: ContentBlock[] = [];
 	let textBytes = 0;
-	for (const part of flattenFallbackMediaBlocks(result.content)) {
-		if (part.type === "image") {
-			images.push(part);
+	for (const block of blocks) {
+		if (block.type === "text") {
+			texts.push({ type: "text", text: block.text });
+			textBytes += Buffer.byteLength(block.text, "utf8");
 		} else {
-			texts.push({ type: "text", text: part.text });
-			textBytes += Buffer.byteLength(part.text, "utf8");
+			attached.push(block);
 		}
 	}
 	const whole = textBytes > MCP_INLINE_TEXT_BYTES;
-	if (!whole && images.length === 0) return { mcp: { content: texts, isError: result.isError }, prompt: [] };
+	if (!whole && attached.length === 0) return { mcp: { content: texts, isError: result.isError }, prompt: [] };
 	const attrs = { toolCallId: result.toolCallId, toolName: result.toolName, isError: result.isError };
 	const reference: McpContent = {
 		type: "text",
-		text: prompt.render(toolResultReferenceTemplate, { ...attrs, whole }),
+		text: prompt.render(toolResultReferenceTemplate, {
+			...attrs,
+			whole,
+			av: attached.some(block => block.type !== "image"),
+		}),
 	};
 	return {
 		mcp: { content: whole ? [reference] : [...texts, reference], isError: result.isError },
 		prompt: [
 			{ type: "text", text: prompt.render(toolResultBlockTemplate, attrs) },
-			...contentBlocks(whole ? result.content : images),
+			...(whole ? blocks : attached),
 			{ type: "text", text: "</tool_result>" },
 		],
 	};
 }
 
-/** ACP input preserves text/image ordering and the complete image bytes. */
-export function inputBlocks(message: InputMessage): ContentBlock[] {
-	return contentBlocks(message.content);
+/** ACP input preserves text/media ordering and the complete media bytes. */
+export function inputBlocks(message: InputMessage, media: AgyMediaSupport): ContentBlock[] {
+	return contentBlocks(message.content, media);
 }
 
 /** Whether a transcript message can be sent directly as ACP user input. */
@@ -305,13 +305,54 @@ export function isInputMessage(message: Message): message is InputMessage {
 	return message.role === "user" || message.role === "developer";
 }
 
-function contentBlocks(content: string | readonly UserContentBlock[]): ContentBlock[] {
+function contentBlocks(content: string | readonly UserContentBlock[], media: AgyMediaSupport): ContentBlock[] {
 	if (typeof content === "string") return [{ type: "text", text: content }];
-	return flattenFallbackMediaBlocks(content).map(part =>
-		part.type === "text"
-			? { type: "text", text: part.text }
-			: { type: "image", data: part.data, mimeType: part.mimeType },
-	);
+	return content.map(part => contentBlock(part, media));
+}
+
+/**
+ * One transcript block as ACP content. agy (1.6.0 advertises `promptCapabilities.audio` and
+ * `embeddedContext`) hands audio blocks and embedded video blobs to the model; ACP has no video
+ * block, so a clip travels as a `resource`. What the model cannot take, or a reference without
+ * bytes (a Gemini Files upload, a URL-only clip), keeps its preview or placeholder.
+ */
+function contentBlock(part: UserContentBlock, media: AgyMediaSupport): ContentBlock {
+	switch (part.type) {
+		case "text":
+			return { type: "text", text: part.text };
+		case "image":
+			return { type: "image", data: part.data, mimeType: part.mimeType };
+		case "audio":
+			return media.audio && part.data
+				? { type: "audio", data: part.data, mimeType: part.mimeType }
+				: { type: "text", text: NON_AUDIO_PLACEHOLDER };
+		case "video_data":
+			if (media.video && part.data) {
+				return {
+					type: "resource",
+					resource: {
+						uri: `attachment:video.${videoExtension(part.mimeType)}`,
+						mimeType: part.mimeType,
+						blob: part.data,
+					},
+				};
+			}
+			return videoFallback(part.preview);
+		case "video":
+			return videoFallback(part.preview);
+	}
+}
+
+function videoFallback(preview: ImageContent | undefined): ContentBlock {
+	return preview
+		? { type: "image", data: preview.data, mimeType: preview.mimeType }
+		: { type: "text", text: NON_VIDEO_PLACEHOLDER };
+}
+
+/** A display name for an embedded clip; agy reads the blob, never this URI. */
+function videoExtension(mimeType: string): string {
+	const subtype = mimeType.split(";", 1)[0]!.split("/")[1] ?? "";
+	return subtype === "quicktime" ? "mov" : /^[a-z0-9]+$/.test(subtype) ? subtype : "bin";
 }
 
 function messageContent(message: Message): unknown {
